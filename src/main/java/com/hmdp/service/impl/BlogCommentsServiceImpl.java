@@ -42,8 +42,8 @@ import static com.hmdp.utils.SystemConstants.DEFAULT_PAGE_SIZE;
  *  &#x670D;&#x52A1;&#x5B9E;&#x73B0;&#x7C7B;
  * </p>
  *
- * @author &#x864E;&#x54E5;
- * @since 2021-12-22
+ * @author G-egg
+ * @since 2026-11-26
  */
 @Slf4j
 @Service

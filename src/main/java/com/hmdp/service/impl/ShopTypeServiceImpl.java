@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.ShopType;
 import com.hmdp.mapper.ShopTypeMapper;
@@ -20,8 +21,8 @@ import static com.hmdp.utils.RedisConstants.CACHE_SHOP_TYPE_KEY;
  *  服务实现类
  * </p>
  *
- * @author 虎哥
- * @since 2021-12-22
+ * @author G-egg
+ * @since 2026-11-26
  */
 @Service
 public class ShopTypeServiceImpl extends ServiceImpl<ShopTypeMapper, ShopType> implements IShopTypeService {
@@ -29,33 +30,25 @@ public class ShopTypeServiceImpl extends ServiceImpl<ShopTypeMapper, ShopType> i
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
-    /**
-     * 查询店铺类型
-     * @return
-     */
+    @Resource
+    private Cache<String, List<ShopType>> shopTypeLocalCache;
+
+    @Override
     public Result queryShopList() {
-        String key = CACHE_SHOP_TYPE_KEY;
-        //1.从redis中查询店铺类型
-        String shopTypeJson = stringRedisTemplate.opsForValue().get(key);
+        List<ShopType> types = shopTypeLocalCache.get(CACHE_SHOP_TYPE_KEY, this::loadShopTypes);
+        return types == null ? Result.fail("店铺类型出错了") : Result.ok(types);
+    }
 
-        //2.如果存在，直接返回
-        if (StrUtil.isNotBlank(shopTypeJson)) {
-            return Result.ok(JSONUtil.toList(shopTypeJson,ShopType.class));
+    private List<ShopType> loadShopTypes(String key) {
+        String json = stringRedisTemplate.opsForValue().get(key);
+        if (StrUtil.isNotBlank(json)) {
+            return JSONUtil.toList(json, ShopType.class);
         }
-
-        //3.不存在，查询数据库
-        List<ShopType> shopType = query().orderByAsc("sort").list();
-
-        //4.不存在，返回报错信息
-        if(shopType == null || shopType.isEmpty()){
-            return Result.fail("店铺类型出错了");
+        List<ShopType> types = query().orderByAsc("sort").list();
+        if (types == null || types.isEmpty()) {
+            return null;
         }
-
-        //5.存在，将店铺类型写入redis
-        stringRedisTemplate.opsForValue().set(key,JSONUtil.toJsonStr(shopType));
-
-        //6.返回数据
-
-        return Result.ok(shopType);
+        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(types));
+        return types;
     }
 }
