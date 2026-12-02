@@ -30,7 +30,10 @@ public class VoucherController {
      */
     @PostMapping
     public Result addVoucher(@RequestBody Voucher voucher) {
-        voucherService.save(voucher);
+        voucher.setType(0);
+        if (!voucherService.save(voucher)) {
+            return Result.fail("新增优惠券失败");
+        }
         return Result.ok(voucher.getId());
     }
 
@@ -41,6 +44,11 @@ public class VoucherController {
      */
     @PostMapping("/seckill")
     public Result addSeckillVoucher(@RequestBody Voucher voucher) {
+        if (voucher.getStock() == null || voucher.getStock() < 0 || voucher.getBeginTime() == null
+                || voucher.getEndTime() == null || !voucher.getBeginTime().isBefore(voucher.getEndTime())) {
+            return Result.fail("请填写有效的库存和秒杀起止时间");
+        }
+        voucher.setType(1);
         voucherService.addSeckillVoucher(voucher);
         return Result.ok(voucher.getId());
     }

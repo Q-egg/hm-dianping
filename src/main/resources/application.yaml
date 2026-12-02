@@ -1,3 +1,10 @@
+hmdp:
+  payment-timeout:
+    policies:
+      voucher-order:
+        wait-time: 5m
+        check-intervals: [10s, 10s, 10s, 20s, 40s, 60s, 150s]
+        cancel-handler: voucherOrderTimeoutHandler
 server:
   port: ${hmdp.server.port}
 spring:
@@ -23,6 +30,26 @@ spring:
         max-idle: ${hmdp.spring.redis.lettuce.pool.max-idle}
         min-idle: ${hmdp.spring.redis.lettuce.pool.min-idle}
         time-between-eviction-runs: ${hmdp.spring.redis.lettuce.pool.time-between-eviction-runs}
+  rabbitmq:
+    host: ${hmdp.spring.rabbitmq.host}
+    port: ${hmdp.spring.rabbitmq.port}
+    username: ${hmdp.spring.rabbitmq.username}
+    password: ${hmdp.spring.rabbitmq.password}
+    virtual-host: ${hmdp.spring.rabbitmq.virtual-host}
+    publisher-confirm-type: ${hmdp.spring.rabbitmq.publisher-confirm-type}
+    publisher-returns: ${hmdp.spring.rabbitmq.publisher-returns}
+    listener:
+      simple:
+        acknowledge-mode: auto
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 1s
+          multiplier: 1
+          max-interval: 1s
+    template:
+      mandatory: ${hmdp.spring.rabbitmq.template.mandatory}
   jackson:
     default-property-inclusion: ${hmdp.spring.jackson.default-property-inclusion} # JSON处理时忽略非空字段
 mybatis-plus:

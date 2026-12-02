@@ -1,6 +1,5 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
@@ -9,33 +8,33 @@ import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.Voucher;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
+import com.hmdp.mapper.SeckillVoucherMapper;
+import com.hmdp.mq.NormalOrderPublisher;
+import com.hmdp.mq.SeckillOrderPublisher;
+import com.hmdp.mq.VoucherOrderMessage;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.service.IVoucherService;
-import com.hmdp.utils.RedisIdWorker;
-import com.hmdp.utils.SimpleRedisLock;
-import com.hmdp.utils.SystemConstants;
-import com.hmdp.utils.UserHolder;
+import com.hmdp.utils.*;
+import com.hmdp.task.PaymentTimeoutService;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.data.redis.connection.stream.*;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.*;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -55,13 +54,27 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private static final int REDEEMED = 3;
     private static final int CANCELED = 4;
     private static final int REFUNDED = 6;
+    private static final String DB_NOW_MILLIS = "UNIX_TIMESTAMP(NOW(3)) * 1000";
+
+    @Resource
+    private PaymentTimeoutService paymentTimeoutService;
+
     private static final int DEMO_PAY_TYPE = 0;
+
+    @Resource
+    private NormalOrderPublisher normalOrderPublisher;
+
+    @Resource
+    private SeckillOrderPublisher seckillOrderPublisher;
 
     @Resource
     private ISeckillVoucherService seckillVoucherService;
 
     @Resource
     private RedisIdWorker redisIdWorker;
+
+    @Resource
+    private SeckillVoucherMapper seckillVoucherMapper;
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
@@ -82,114 +95,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     static {
         SECKILL_SCRIPT = new DefaultRedisScript<>();
-        SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
+        SECKILL_SCRIPT.setLocation(new ClassPathResource("seckill_rabbit.lua"));
         SECKILL_SCRIPT.setResultType(Long.class);
     }
 
-//    //阻塞队列
-//    private BlockingQueue<VoucherOrder> orderTasks = new ArrayBlockingQueue<>(1024 * 1024);
-
-    //线程池
-    private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
-
-    @PostConstruct
-    private void init(){
-        SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
-    }
-
-    //使用内部类执行线程任务
-    private class VoucherOrderHandler implements Runnable {
-        String queueName = "stream.orders";
-
-        @Override
-        public void run() {
-            while (true) {
-
-                try {
-                    //1.获取消息队列中的订单信息 XGROUP GROUP g1 c1 COUNT 1 BLOCK 2000 STREAMS streams.order >
-                    List<MapRecord<String, Object, Object>> list = stringRedisTemplate.opsForStream().read(
-                            Consumer.from("g1", "c1"),
-                            StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2)),
-                            StreamOffset.create(queueName, ReadOffset.lastConsumed())
-                    );
-                    //2.判断消息获取是否成功
-                    if (list == null || list.isEmpty()) {
-                        //2.1如果获取失败，说明没有消息，继续下一次循环
-                        continue;
-                    }
-
-                    //3.解析消息中的订单信息
-                    MapRecord<String, Object, Object> record = list.get(0);
-                    Map<Object, Object> values = record.getValue();
-                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values, new VoucherOrder(), true);
-                    //4.如果获取成功，则可以下单
-                    handlerVoucherOrder(voucherOrder);
-                    //5.ACK确认 sack streams.orders g1 id
-                    RecordId id = record.getId();
-                    stringRedisTemplate.opsForStream().acknowledge(queueName, "g1", id);
-                } catch (Exception e) {
-                    log.error("处理订单异常", e);
-                    handlePendingList();
-                }
-            }
-        }
-
-        private void handlePendingList() {
-            while (true) {
-
-                try {
-                    //1.获取pending-list中的订单信息 XGROUP GROUP g1 c1 COUNT 1 STREAMS streams.order 0
-                    List<MapRecord<String, Object, Object>> list = stringRedisTemplate.opsForStream().read(
-                            Consumer.from("g1", "c1"),
-                            StreamReadOptions.empty().count(1),
-                            StreamOffset.create(queueName, ReadOffset.from("0"))
-                    );
-                    //2.判断消息获取是否成功
-                    if (list == null || list.isEmpty()) {
-                        //2.1如果获取失败，说明pending-list没有消息，结束循环
-                        break;
-                    }
-
-                    //3.解析消息中的订单信息
-                    MapRecord<String, Object, Object> record = list.get(0);
-                    Map<Object, Object> values = record.getValue();
-                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values, new VoucherOrder(), true);
-                    //4.如果获取成功，则可以下单
-                    handlerVoucherOrder(voucherOrder);
-                    //5.ACK确认 sack streams.orders g1 id
-                    RecordId id = record.getId();
-                    stringRedisTemplate.opsForStream().acknowledge(queueName, "g1", id);
-                }catch (Exception e) {
-                    log.error("处理pending-list订单异常", e);
-                    try {
-                        Thread.sleep(20);
-                    } catch (InterruptedException ex) {
-                        ex.printStackTrace();
-                    }
-                }
-            }
-        }
-    }
-
-//    //使用内部类执行线程任务
-//    private class VoucherOrderHandler implements Runnable{
-//
-//        @Override
-//        public void run() {
-//            while(true){
-//                //1.获取队列中的订单信息
-//                try {
-//                    VoucherOrder voucherOrder = orderTasks.take();
-//                    //2.创建订单
-//                    handlerVoucherOrder(voucherOrder);
-//                } catch (Exception e) {
-//                    log.error("处理订单异常",e);
-//                }
-//            }
-//        }
-//    }
-
-    private void handlerVoucherOrder(VoucherOrder voucherOrder) {
+    public void handlerSeckillVoucherOrder(VoucherOrder voucherOrder) {
         Long userId = voucherOrder.getUserId();
         RLock lock = redissonClient.getLock("lock:order:" + userId);
         lock.lock();
@@ -201,14 +111,30 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }
 
     public Result seckillVoucher(Long voucherId){
+        SeckillVoucher offer = seckillVoucherMapper.findOnSale(voucherId);
+        if (offer == null) {
+            return Result.fail("秒杀券不存在或未上架");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(offer.getBeginTime())) {
+            return Result.fail("优惠券秒杀尚未开始");
+        }
+        if (now.isAfter(offer.getEndTime())) {
+            return Result.fail("优惠券秒杀已经结束");
+        }
+        if (offer.getStock() <= 0) {
+            return Result.fail("库存不足");
+        }
         Long userId = UserHolder.getUser().getId();
         long orderId = redisIdWorker.nextId("order");
 
+        VoucherOrderMessage message = newOrderMessage(orderId, userId, voucherId);
         //1.执行lua脚本
         Long result = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
-                voucherId.toString(), userId.toString(),String.valueOf(orderId)
+                voucherId.toString(), userId.toString(), String.valueOf(orderId),
+                message.getAcceptedAt().toString(), message.getPayExpireAt().toString()
         );
         int r = result.intValue();
         //2.判断结果是否为0
@@ -216,36 +142,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             //3.不为0，代表没有购买资格
             return Result.fail(r == 1 ? "库存不足": "无购买资格");
         }
-        return Result.ok(orderId);
+        seckillOrderPublisher.publish(message);
+        return Result.ok(String.valueOf(orderId));
     }
 
-//    public Result seckillVoucher(Long voucherId){
-//        Long userId = UserHolder.getUser().getId();
-//
-//        //1.执行lua脚本
-//        Long result = stringRedisTemplate.execute(
-//                SECKILL_SCRIPT,
-//                Collections.emptyList(),
-//                voucherId.toString(), userId.toString()
-//        );
-//        int r = result.intValue();
-//        //2.判断结果是否为0
-//        if(r != 0){
-//            //3.不为0，代表没有购买资格
-//            return Result.fail(r == 1 ? "库存不足": "无购买资格");
-//        }
-//        long orderId = redisIdWorker.nextId("order");
-//        //4.为0，代表有购买资格，将下单信息保存到阻塞队列
-//        //创建订单
-//        VoucherOrder voucherOrder = new VoucherOrder();
-//        voucherOrder.setId(orderId);
-//        voucherOrder.setUserId(userId);
-//        voucherOrder.setVoucherId(voucherId);
-//        //获取代理对象（事务），只有使用代理对象才能开启事务，如果使用this调用内部方法，会绕开代理对象，无法开启事务
-//        proxy = (IVoucherOrderService) AopContext.currentProxy();
-//        orderTasks.add(voucherOrder);
-//        return Result.ok(orderId);
-//    }
 //    public Result seckillVoucher(Long voucherId) throws InterruptedException {
 //
 //        LocalDateTime now = LocalDateTime.now();
@@ -338,6 +238,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return;
         }
 
+        if (expiredOnArrival(voucherOrder)) {
+            cancelReservation(voucherOrder, "支付时间已过");
+            return;
+        }
+
         // 已取消和已退款的订单不占用再次购买资格。
         Long userId = voucherOrder.getUserId();
         int count = query()
@@ -349,7 +254,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         //two 判断订单是否存在
         if(count > 0){
             //用户已经购买过了
-            log.error("该优惠券只允许下单一次哦");
+            cancelReservation(voucherOrder, "用户已有有效订单");
             return;
         }
 
@@ -360,13 +265,38 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .update();
         if(!success){
             //扣减失败
-            log.error("优惠券库存不足");
+            cancelReservation(voucherOrder, "数据库库存不足");
             return;
         }
 
-        save(voucherOrder);
+        voucherOrder.setStatus(UNPAID);
+        persistOrder(voucherOrder);
+        registerTimeout(voucherOrder);
+    }
 
+    private void registerTimeout(VoucherOrder order) {
+        if (order.getPayExpireAt() != null) {
+            paymentTimeoutService.register(VoucherOrderTimeoutHandler.BUSINESS, order.getId(),
+                    order.getAcceptedAt(), order.getPayExpireAt());
+        }
+    }
 
+    private boolean expiredOnArrival(VoucherOrder order) {
+        return order.getPayExpireAt() != null && order.getPayExpireAt() <= System.currentTimeMillis();
+    }
+
+    private void cancelReservation(VoucherOrder order, String reason) {
+        log.warn("秒杀预订未成交，订单 {}：{}", order.getId(), reason);
+        order.setStatus(CANCELED);
+        persistOrder(order);
+        // 未扣减过 MySQL 库存，只回补本次 Redis 预订。
+        seckillStockReleaseService.enqueue(order);
+    }
+
+    private void persistOrder(VoucherOrder order) {
+        if (!save(order)) {
+            throw new IllegalStateException("保存订单失败");
+        }
     }
 
     @Override
@@ -388,21 +318,24 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if(!Integer.valueOf(0).equals(type)){
             return Result.fail("该优惠券不是普通券");
         }
-        if(status != 1) {
+        if(!Integer.valueOf(1).equals(status)) {
             return Result.fail("该优惠券已经下架或过期");
         }
         long orderId = redisIdWorker.nextId("order");
-        VoucherOrder voucherOrder = new VoucherOrder();
-        voucherOrder.setId(orderId);
-        voucherOrder.setUserId(userId);
-        voucherOrder.setVoucherId(voucherId);
-        voucherOrder.setStatus(UNPAID);
-        boolean save = save(voucherOrder);
-        if(!save)
-        {
-            return Result.fail("优惠券下单失败");
-        }
+
+        normalOrderPublisher.enqueue(newOrderMessage(orderId, userId, voucherId));
         return Result.ok(String.valueOf(orderId));
+    }
+
+    private VoucherOrderMessage newOrderMessage(long orderId, long userId, long voucherId) {
+        long acceptedAt = System.currentTimeMillis();
+        VoucherOrderMessage message = new VoucherOrderMessage();
+        message.setOrderId(orderId);
+        message.setUserId(userId);
+        message.setVoucherId(voucherId);
+        message.setAcceptedAt(acceptedAt);
+        message.setPayExpireAt(paymentTimeoutService.deadline(VoucherOrderTimeoutHandler.BUSINESS, acceptedAt));
+        return message;
     }
 
     @Override
@@ -444,10 +377,56 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Override
     public Result payOrder(Long id) {
         boolean updated = orderUpdate(id, UNPAID, PAID)
+                .and(w -> w.isNull("pay_expire_at").or().apply("pay_expire_at > " + DB_NOW_MILLIS))
                 .set("pay_type", DEMO_PAY_TYPE)
                 .set("pay_time", LocalDateTime.now())
                 .update();
         return orderUpdateResult(updated);
+    }
+
+    @Override
+    public boolean isAwaitingPayment(long orderId) {
+        return query().eq("id", orderId).eq("status", UNPAID).count() > 0;
+    }
+
+    @Override
+    @Transactional
+    public boolean cancelIfExpired(long orderId) {
+        boolean canceled = update().eq("id", orderId).eq("status", UNPAID)
+                .apply("pay_expire_at <= " + DB_NOW_MILLIS).set("status", CANCELED).update();
+        if (canceled) {
+            restoreOrderStock(orderId);
+        }
+        return canceled;
+    }
+
+    @Override
+    @Transactional
+    public boolean cancelUnpaidAfterFailure(long orderId) {
+        boolean updated = update().eq("id", orderId).eq("status", UNPAID).set("status", CANCELED).update();
+        if (updated) {
+            restoreOrderStock(orderId);
+        }
+        return updated;
+    }
+
+    @Override
+    @Transactional
+    public void closeFailedCreation(VoucherOrder order, boolean seckill) {
+        VoucherOrder existing = getById(order.getId());
+        if (existing != null) {
+            if (!Objects.equals(existing.getUserId(), order.getUserId())
+                    || !Objects.equals(existing.getVoucherId(), order.getVoucherId())) {
+                throw new IllegalStateException("死信与已有订单身份不符，orderId=" + order.getId());
+            }
+            cancelUnpaidAfterFailure(order.getId());
+        } else if (seckill) {
+            // 建单事务已回滚，只需返还 Redis 预订。
+            cancelReservation(order, "死信重放失败");
+        } else {
+            order.setStatus(CANCELED);
+            persistOrder(order);
+        }
     }
 
     @Override
@@ -475,10 +454,39 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         return finishOrder(id, updated);
     }
 
+    @Override
+    @Transactional
+    public void createNormalOrder(VoucherOrder voucherOrder) {
+        voucherOrder.setStatus(expiredOnArrival(voucherOrder) ? CANCELED : UNPAID);
+
+        try {
+            persistOrder(voucherOrder);
+        } catch (DuplicateKeyException e) {
+            VoucherOrder existing = getById(voucherOrder.getId());
+
+            if (existing == null
+                    || !Objects.equals(existing.getUserId(), voucherOrder.getUserId())
+                    || !Objects.equals(existing.getVoucherId(), voucherOrder.getVoucherId())) {
+                throw e;
+            }
+
+            log.info("普通订单已处理，忽略重复消息，orderId={}", voucherOrder.getId());
+            return;
+        }
+        if (voucherOrder.getStatus() == UNPAID) {
+            registerTimeout(voucherOrder);
+        }
+    }
+
     private Result finishOrder(Long id, boolean updated) {
         if (!updated) {
             return orderUpdateResult(false);
         }
+        restoreOrderStock(id);
+        return Result.ok();
+    }
+
+    private void restoreOrderStock(long id) {
         VoucherOrder order = getById(id);
         boolean restored = seckillVoucherService.update()
                 .eq("voucher_id", order.getVoucherId())
@@ -486,8 +494,12 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .update();
         if (restored) {
             seckillStockReleaseService.enqueue(order);
+        } else {
+            Voucher voucher = voucherService.getById(order.getVoucherId());
+            if (voucher != null && Integer.valueOf(1).equals(voucher.getType())) {
+                throw new IllegalStateException("秒杀库存记录缺失，订单状态已回滚");
+            }
         }
-        return Result.ok();
     }
 
     private UpdateChainWrapper<VoucherOrder> orderUpdate(Long id, int status, int nextStatus) {

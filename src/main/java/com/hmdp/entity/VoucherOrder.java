@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
@@ -60,6 +61,13 @@ public class VoucherOrder implements Serializable {
      * 下单时间
      */
     private LocalDateTime createTime;
+
+    /** 支付截止时间（Unix 毫秒），历史订单可为空。 */
+    private Long payExpireAt;
+
+    @TableField(exist = false)
+    @JsonIgnore
+    private Long acceptedAt;
 
     /**
      * 支付时间

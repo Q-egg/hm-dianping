@@ -31,9 +31,21 @@ public interface IVoucherOrderService extends IService<VoucherOrder> {
 
     Result payOrder(Long id);
 
+    boolean isAwaitingPayment(long orderId);
+
+    boolean cancelIfExpired(long orderId);
+
+    boolean cancelUnpaidAfterFailure(long orderId);
+
+    void closeFailedCreation(VoucherOrder order, boolean seckill);
+
     Result cancelOrder(Long id);
 
     Result redeemOrder(Long id);
 
     Result refundOrder(Long id);
+
+    void createNormalOrder(VoucherOrder voucherOrder);
+
+    void handlerSeckillVoucherOrder(VoucherOrder voucherOrder);
 }
